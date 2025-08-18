@@ -7,7 +7,7 @@ from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker, Session
 from pydantic import BaseModel, Field
 from typing import Dict, Any, Optional, List
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 import logging
 
@@ -28,12 +28,33 @@ class LogEntry(Base):
     id = Column(Integer, primary_key=True, index=True)
     timestamp = Column(DateTime, nullable=False)
     service_name = Column(String(255), nullable=False, index=True)
+    hostname = Column(String(255), nullable=False, index=True, default="unknown_host")
     log_level = Column(String(50), nullable=False, index=True)
     message = Column(Text, nullable=False)
     raw_data = Column(Text, nullable=True)  # Store original JSON for reference
 
 # Create tables
 Base.metadata.create_all(bind=engine)
+
+# Ensure schema migrations for new columns
+def ensure_schema():
+    """Ensure database schema includes required columns (SQLite simple migration)."""
+    from sqlalchemy import text  # noqa: F401 (kept for potential future use)
+    # Use an explicit transaction so changes are committed
+    with engine.begin() as conn:
+        cols = [row[1] for row in conn.exec_driver_sql("PRAGMA table_info(log_entries)")]
+        if 'hostname' not in cols:
+            conn.exec_driver_sql("ALTER TABLE log_entries ADD COLUMN hostname VARCHAR(255)")
+            # Backfill existing rows
+            conn.exec_driver_sql(
+                """
+                UPDATE log_entries
+                SET hostname = 'unknown_host'
+                WHERE hostname IS NULL
+                """
+            )
+
+ensure_schema()
 
 # Pydantic Models
 class LogInput(BaseModel):
@@ -44,12 +65,14 @@ class NormalizedLog(BaseModel):
     """Normalized log structure"""
     timestamp: datetime
     service_name: str
+    hostname: str
     log_level: str
     message: str
 
 class ServiceStats(BaseModel):
-    """Statistics for a service"""
+    """Statistics for a service-host pair"""
     service_name: str
+    hostname: str
     error_count: int
     warning_count: int
     total_logs: int
@@ -86,7 +109,10 @@ def normalize_timestamp(raw_data: Dict[str, Any]) -> datetime:
                 # Try to parse various timestamp formats
                 try:
                     # ISO format
-                    return datetime.fromisoformat(timestamp_value.replace('Z', '+00:00'))
+                    dt = datetime.fromisoformat(timestamp_value.replace('Z', '+00:00'))
+                    if dt.tzinfo is not None:
+                        dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+                    return dt
                 except ValueError:
                     try:
                         # Common log format
@@ -99,7 +125,7 @@ def normalize_timestamp(raw_data: Dict[str, Any]) -> datetime:
                             continue
             elif isinstance(timestamp_value, (int, float)):
                 # Unix timestamp
-                return datetime.fromtimestamp(timestamp_value)
+                return datetime.utcfromtimestamp(timestamp_value)
     
     # Default to current time if no valid timestamp found
     logger.warning("No valid timestamp found in log data, using current time")
@@ -115,6 +141,14 @@ def normalize_service_name(raw_data: Dict[str, Any]) -> str:
     
     # Default service name if none found
     return "unknown_service"
+
+def normalize_hostname(raw_data: Dict[str, Any]) -> str:
+    """Extract hostname from various fields"""
+    host_fields = ['hostname', 'host', 'node', 'machine', 'host_name']
+    for field in host_fields:
+        if field in raw_data and raw_data[field]:
+            return str(raw_data[field])
+    return "unknown_host"
 
 def normalize_log_level(raw_data: Dict[str, Any]) -> str:
     """Extract and normalize log level"""
@@ -151,6 +185,7 @@ def normalize_message(raw_data: Dict[str, Any]) -> str:
     # If no specific message field, create a summary
     excluded_fields = {'timestamp', 'time', '@timestamp', 'datetime', 'created_at', 
                       'service', 'service_name', 'application', 'app', 'component', 'source',
+                      'host', 'hostname', 'node', 'machine', 'host_name',
                       'level', 'log_level', 'severity', 'priority'}
     
     remaining_data = {k: v for k, v in raw_data.items() if k not in excluded_fields}
@@ -164,6 +199,7 @@ def normalize_log_data(raw_data: Dict[str, Any]) -> NormalizedLog:
     return NormalizedLog(
         timestamp=normalize_timestamp(raw_data),
         service_name=normalize_service_name(raw_data),
+        hostname=normalize_hostname(raw_data),
         log_level=normalize_log_level(raw_data),
         message=normalize_message(raw_data)
     )
@@ -187,6 +223,7 @@ async def ingest_log(log_input: LogInput, db: Session = Depends(get_db)):
         db_log = LogEntry(
             timestamp=normalized_log.timestamp,
             service_name=normalized_log.service_name,
+            hostname=normalized_log.hostname,
             log_level=normalized_log.log_level,
             message=normalized_log.message,
             raw_data=json.dumps(log_input.data)
@@ -218,27 +255,30 @@ async def get_stats(db: Session = Depends(get_db)):
     """
     try:
         # Query to get stats per service
-        from sqlalchemy import func
+        from sqlalchemy import func, case
         
         stats_query = db.query(
             LogEntry.service_name,
+            LogEntry.hostname,
             func.count().label('total_logs'),
-            func.sum(func.case([(LogEntry.log_level == 'ERROR', 1)], else_=0)).label('error_count'),
-            func.sum(func.case([(LogEntry.log_level == 'WARNING', 1)], else_=0)).label('warning_count')
-        ).group_by(LogEntry.service_name).all()
+            func.sum(case((LogEntry.log_level == 'ERROR', 1), else_=0)).label('error_count'),
+            func.sum(case((LogEntry.log_level == 'WARNING', 1), else_=0)).label('warning_count')
+        ).group_by(LogEntry.service_name, LogEntry.hostname).all()
         
         service_stats = []
         for stat in stats_query:
             service_stats.append(ServiceStats(
                 service_name=stat.service_name,
+                hostname=stat.hostname,
                 error_count=stat.error_count or 0,
                 warning_count=stat.warning_count or 0,
                 total_logs=stat.total_logs
             ))
         
+        total_services = len({s.service_name for s in service_stats})
         return StatsResponse(
             stats=service_stats,
-            total_services=len(service_stats)
+            total_services=total_services
         )
         
     except Exception as e:
