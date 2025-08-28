@@ -372,5 +372,140 @@ def test_source_type_filtering_multiple_source_fields():
     assert result["status"] == "filtered"
     assert result["detected_source_type"] == "application"
 
+# Retention Policy Tests
+
+def test_get_retention_policies():
+    """Test getting current retention policies"""
+    response = client.get("/retention/policies")
+    assert response.status_code == 200
+    
+    result = response.json()
+    assert "policies" in result
+    assert "total_policies" in result
+    assert result["total_policies"] > 0
+
+def test_add_retention_policy():
+    """Test adding a new retention policy"""
+    policy_data = {
+        "log_level": "ERROR",
+        "service_name": "test-service",
+        "retention_days": 120
+    }
+    
+    response = client.post("/retention/policies", json=policy_data)
+    assert response.status_code == 200
+    
+    result = response.json()
+    assert result["status"] == "success"
+    assert result["policy"]["log_level"] == "ERROR"
+    assert result["policy"]["service_name"] == "test-service"
+    assert result["policy"]["retention_days"] == 120
+
+def test_add_duplicate_retention_policy():
+    """Test adding a duplicate retention policy should fail"""
+    policy_data = {
+        "log_level": "ERROR",
+        "service_name": "unique-test-service",
+        "retention_days": 90
+    }
+    
+    # First addition should succeed
+    response = client.post("/retention/policies", json=policy_data)
+    assert response.status_code == 200
+    
+    # Second addition should fail with 409
+    response = client.post("/retention/policies", json=policy_data)
+    assert response.status_code == 409
+
+def test_add_invalid_retention_policy():
+    """Test adding retention policy with invalid log level"""
+    policy_data = {
+        "log_level": "INVALID",
+        "service_name": "test-service",
+        "retention_days": 30
+    }
+    
+    response = client.post("/retention/policies", json=policy_data)
+    assert response.status_code == 400
+
+def test_update_retention_policy():
+    """Test updating an existing retention policy"""
+    # First add a policy
+    policy_data = {
+        "log_level": "WARNING",
+        "service_name": "update-test-service",
+        "retention_days": 30
+    }
+    client.post("/retention/policies", json=policy_data)
+    
+    # Update the policy
+    updated_policy = {
+        "log_level": "WARNING",
+        "service_name": "update-test-service",
+        "retention_days": 45
+    }
+    
+    response = client.put("/retention/policies", json=updated_policy)
+    assert response.status_code == 200
+    
+    result = response.json()
+    assert result["status"] == "success"
+    assert result["policy"]["retention_days"] == 45
+
+def test_update_nonexistent_retention_policy():
+    """Test updating a non-existent retention policy"""
+    policy_data = {
+        "log_level": "DEBUG",
+        "service_name": "nonexistent-service",
+        "retention_days": 30
+    }
+    
+    response = client.put("/retention/policies", json=policy_data)
+    assert response.status_code == 404
+
+def test_delete_retention_policy():
+    """Test deleting a retention policy"""
+    # First add a policy
+    policy_data = {
+        "log_level": "INFO",
+        "service_name": "delete-test-service",
+        "retention_days": 30
+    }
+    client.post("/retention/policies", json=policy_data)
+    
+    # Delete the policy
+    response = client.delete("/retention/policies?log_level=INFO&service_name=delete-test-service")
+    assert response.status_code == 200
+    
+    result = response.json()
+    assert result["status"] == "success"
+
+def test_delete_nonexistent_retention_policy():
+    """Test deleting a non-existent retention policy"""
+    response = client.delete("/retention/policies?log_level=TRACE&service_name=nonexistent-service")
+    assert response.status_code == 404
+
+def test_preview_cleanup():
+    """Test previewing retention cleanup"""
+    response = client.get("/retention/preview")
+    assert response.status_code == 200
+    
+    result = response.json()
+    assert "total_logs_to_delete" in result
+    assert "preview_results" in result
+    assert "current_total_logs" in result
+
+def test_manual_cleanup():
+    """Test manual retention cleanup"""
+    response = client.post("/retention/cleanup")
+    assert response.status_code == 200
+    
+    result = response.json()
+    assert "total_logs_before" in result
+    assert "total_logs_after" in result
+    assert "logs_deleted" in result
+    assert "cleanup_duration_seconds" in result
+    assert "policies_applied" in result
+
 if __name__ == "__main__":
     pytest.main([__file__])

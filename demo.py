@@ -195,8 +195,66 @@ def test_service():
     else:
         print(f"   ❌ Failed to get service logs - {response.status_code}: {response.text}")
     
+    # Test retention policy management
+    print("\n7. Testing retention policy management...")
+    
+    # Get current policies
+    print("   📋 Current retention policies:")
+    response = requests.get(f"{BASE_URL}/retention/policies")
+    if response.status_code == 200:
+        policies = response.json()
+        print(f"      Total policies: {policies['total_policies']}")
+        for policy in policies["policies"][:3]:  # Show first 3
+            print(f"      - {policy['log_level']} logs for '{policy['service_name']}': {policy['retention_days']} days")
+    
+    # Add a custom retention policy
+    print("   ➕ Adding custom retention policy...")
+    custom_policy = {
+        "log_level": "ERROR",
+        "service_name": "critical-service",
+        "retention_days": 365
+    }
+    response = requests.post(f"{BASE_URL}/retention/policies", json=custom_policy)
+    if response.status_code == 200:
+        print("      ✅ Custom policy added successfully")
+    else:
+        print(f"      ❌ Failed to add policy: {response.status_code}")
+    
+    # Preview cleanup
+    print("   🔍 Previewing retention cleanup...")
+    response = requests.get(f"{BASE_URL}/retention/preview")
+    if response.status_code == 200:
+        preview = response.json()
+        print(f"      📊 Current total logs: {preview['current_total_logs']}")
+        print(f"      🗑️  Logs to delete: {preview['total_logs_to_delete']}")
+        if preview["preview_results"]:
+            print("      📋 Cleanup preview:")
+            for result in preview["preview_results"][:2]:  # Show first 2
+                print(f"         - {result['logs_to_delete']} logs older than {result['retention_days']} days")
+    
+    # Manual cleanup (if there are logs to delete)
+    if preview.get("total_logs_to_delete", 0) > 0:
+        print("   🧹 Performing manual cleanup...")
+        response = requests.post(f"{BASE_URL}/retention/cleanup")
+        if response.status_code == 200:
+            cleanup_stats = response.json()
+            print(f"      ✅ Cleanup completed: {cleanup_stats['logs_deleted']} logs deleted")
+            print(f"      ⏱️  Duration: {cleanup_stats['cleanup_duration_seconds']:.2f}s")
+        else:
+            print(f"      ❌ Cleanup failed: {response.status_code}")
+    else:
+        print("      ℹ️  No logs to clean up at this time")
+    
     print("\n" + "=" * 50)
-    print("🎉 Demo completed! Check the API documentation at http://localhost:8000/docs")
+    print("🎉 Demo completed! Features demonstrated:")
+    print("   ✅ Log ingestion with multiple formats")
+    print("   ✅ Source type filtering")
+    print("   ✅ Statistics and analytics")
+    print("   ✅ Service-specific log retrieval")
+    print("   ✅ Retention policy management")
+    print("   ✅ Automatic log cleanup")
+    print("\n📚 Check the API documentation at http://localhost:8000/docs")
+    print("🔧 Retention policies run automatically every hour")
 
 if __name__ == "__main__":
     try:
