@@ -1,9 +1,9 @@
 """
 FastAPI Microservice for Log Ingestion and Analysis
 """
-from fastapi import FastAPI, HTTPException, Depends
+from fastapi import FastAPI, HTTPException, Depends, Query
 from sqlalchemy import create_engine, Column, Integer, String, DateTime, Text
-from sqlalchemy.ext.declarative import declarative_base
+from sqlalchemy.orm import declarative_base
 from sqlalchemy.orm import sessionmaker, Session
 from pydantic import BaseModel, Field
 from typing import Dict, Any, Optional, List
@@ -125,11 +125,11 @@ def normalize_timestamp(raw_data: Dict[str, Any]) -> datetime:
                             continue
             elif isinstance(timestamp_value, (int, float)):
                 # Unix timestamp
-                return datetime.utcfromtimestamp(timestamp_value)
+                return datetime.fromtimestamp(timestamp_value, tz=timezone.utc).replace(tzinfo=None)
     
     # Default to current time if no valid timestamp found
     logger.warning("No valid timestamp found in log data, using current time")
-    return datetime.utcnow()
+    return datetime.now(timezone.utc).replace(tzinfo=None)
 
 def normalize_service_name(raw_data: Dict[str, Any]) -> str:
     """Extract service name from various fields"""
@@ -194,6 +194,27 @@ def normalize_message(raw_data: Dict[str, Any]) -> str:
     
     return "No message content found"
 
+def extract_source_type(raw_data: Dict[str, Any]) -> Optional[str]:
+    """Extract source type from various fields in log data"""
+    source_type_fields = ['source_type', 'type', 'log_type', 'format', 'source_format', 'kind']
+    
+    for field in source_type_fields:
+        if field in raw_data and raw_data[field]:
+            return str(raw_data[field]).lower()
+    
+    return None
+
+def matches_source_type_filter(raw_data: Dict[str, Any], source_type_filter: Optional[str]) -> bool:
+    """Check if log data matches the source type filter"""
+    if not source_type_filter:
+        return True
+    
+    log_source_type = extract_source_type(raw_data)
+    if not log_source_type:
+        return False
+    
+    return log_source_type == source_type_filter.lower()
+
 def normalize_log_data(raw_data: Dict[str, Any]) -> NormalizedLog:
     """Normalize raw log data into consistent schema"""
     return NormalizedLog(
@@ -211,11 +232,34 @@ async def root():
     return {"message": "Log Ingestion Microservice is running", "status": "healthy"}
 
 @app.post("/logs")
-async def ingest_log(log_input: LogInput, db: Session = Depends(get_db)):
+async def ingest_log(
+    log_input: LogInput, 
+    source_type: Optional[str] = Query(
+        None, 
+        description="Filter logs by source type. Only logs matching this source type will be processed and stored.",
+        examples=["application", "system", "audit"]
+    ),
+    db: Session = Depends(get_db)
+):
     """
-    Ingest a JSON log entry, normalize it, and store in database
+    Ingest a JSON log entry, normalize it, and store in database.
+    
+    Optionally filter by source_type - if provided, only logs with matching source_type 
+    will be processed and stored. The source_type is extracted from fields like 
+    'source_type', 'type', 'log_type', 'format', 'source_format', or 'kind' in the log data.
     """
     try:
+        # Check if log matches source type filter
+        if not matches_source_type_filter(log_input.data, source_type):
+            detected_source_type = extract_source_type(log_input.data)
+            logger.info(f"Log filtered out - source_type filter: '{source_type}', detected: '{detected_source_type}'")
+            return {
+                "status": "filtered",
+                "message": f"Log filtered out due to source_type mismatch",
+                "filter": source_type,
+                "detected_source_type": detected_source_type
+            }
+        
         # Normalize the log data
         normalized_log = normalize_log_data(log_input.data)
         
@@ -240,7 +284,7 @@ async def ingest_log(log_input: LogInput, db: Session = Depends(get_db)):
             "status": "success",
             "message": "Log ingested successfully",
             "log_id": db_log.id,
-            "normalized_data": normalized_log.dict()
+            "normalized_data": normalized_log.model_dump()
         }
         
     except Exception as e:

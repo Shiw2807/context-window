@@ -185,5 +185,192 @@ def test_get_logs_by_service_with_filter():
     result = response.json()
     assert result["service_name"] == "service-a"
 
+def test_source_type_filtering_with_matching_type():
+    """Test log ingestion with source_type filter - matching case"""
+    log_data = {
+        "data": {
+            "timestamp": "2024-01-15T10:30:00Z",
+            "service": "filtered-service",
+            "level": "INFO",
+            "message": "Test message",
+            "source_type": "application"
+        }
+    }
+    
+    response = client.post("/logs?source_type=application", json=log_data)
+    assert response.status_code == 200
+    
+    result = response.json()
+    assert result["status"] == "success"
+    assert "log_id" in result
+    assert result["normalized_data"]["service_name"] == "filtered-service"
+
+def test_source_type_filtering_with_non_matching_type():
+    """Test log ingestion with source_type filter - non-matching case"""
+    log_data = {
+        "data": {
+            "timestamp": "2024-01-15T10:30:00Z",
+            "service": "filtered-service",
+            "level": "INFO",
+            "message": "Test message",
+            "source_type": "system"
+        }
+    }
+    
+    response = client.post("/logs?source_type=application", json=log_data)
+    assert response.status_code == 200
+    
+    result = response.json()
+    assert result["status"] == "filtered"
+    assert result["filter"] == "application"
+    assert result["detected_source_type"] == "system"
+    assert "log_id" not in result
+
+def test_source_type_filtering_no_source_type_in_log():
+    """Test log ingestion with source_type filter when log has no source_type"""
+    log_data = {
+        "data": {
+            "timestamp": "2024-01-15T10:30:00Z",
+            "service": "filtered-service",
+            "level": "INFO",
+            "message": "Test message"
+        }
+    }
+    
+    response = client.post("/logs?source_type=application", json=log_data)
+    assert response.status_code == 200
+    
+    result = response.json()
+    assert result["status"] == "filtered"
+    assert result["filter"] == "application"
+    assert result["detected_source_type"] is None
+
+def test_source_type_filtering_no_filter():
+    """Test log ingestion without source_type filter"""
+    log_data = {
+        "data": {
+            "timestamp": "2024-01-15T10:30:00Z",
+            "service": "unfiltered-service",
+            "level": "INFO",
+            "message": "Test message",
+            "source_type": "system"
+        }
+    }
+    
+    response = client.post("/logs", json=log_data)
+    assert response.status_code == 200
+    
+    result = response.json()
+    assert result["status"] == "success"
+    assert "log_id" in result
+    assert result["normalized_data"]["service_name"] == "unfiltered-service"
+
+def test_source_type_extraction_from_different_fields():
+    """Test source type extraction from various field names"""
+    test_cases = [
+        {"source_type": "application"},
+        {"type": "system"},
+        {"log_type": "audit"},
+        {"format": "json"},
+        {"source_format": "syslog"},
+        {"kind": "event"}
+    ]
+    
+    for i, log_fields in enumerate(test_cases):
+        expected_type = list(log_fields.values())[0]
+        log_data = {
+            "data": {
+                "timestamp": "2024-01-15T10:30:00Z",
+                "service": f"test-service-{i}",
+                "level": "INFO",
+                "message": f"Test message {i}",
+                **log_fields
+            }
+        }
+        
+        # Test with matching filter
+        response = client.post(f"/logs?source_type={expected_type}", json=log_data)
+        assert response.status_code == 200
+        result = response.json()
+        assert result["status"] == "success"
+        
+        # Test with non-matching filter
+        response = client.post("/logs?source_type=nonmatching", json=log_data)
+        assert response.status_code == 200
+        result = response.json()
+        assert result["status"] == "filtered"
+        assert result["detected_source_type"] == expected_type
+
+def test_source_type_case_insensitive():
+    """Test that source_type filtering is case insensitive"""
+    log_data = {
+        "data": {
+            "timestamp": "2024-01-15T10:30:00Z",
+            "service": "case-test-service",
+            "level": "INFO",
+            "message": "Test message",
+            "source_type": "APPLICATION"
+        }
+    }
+    
+    # Test with lowercase filter
+    response = client.post("/logs?source_type=application", json=log_data)
+    assert response.status_code == 200
+    result = response.json()
+    assert result["status"] == "success"
+    
+    # Test with uppercase filter
+    response = client.post("/logs?source_type=APPLICATION", json=log_data)
+    assert response.status_code == 200
+    result = response.json()
+    assert result["status"] == "success"
+
+def test_source_type_filtering_with_empty_string():
+    """Test source_type filtering with empty string values"""
+    log_data = {
+        "data": {
+            "timestamp": "2024-01-15T10:30:00Z",
+            "service": "empty-test-service",
+            "level": "INFO",
+            "message": "Test message",
+            "source_type": ""
+        }
+    }
+    
+    response = client.post("/logs?source_type=application", json=log_data)
+    assert response.status_code == 200
+    
+    result = response.json()
+    assert result["status"] == "filtered"
+    assert result["detected_source_type"] is None
+
+def test_source_type_filtering_multiple_source_fields():
+    """Test source_type extraction when multiple source type fields are present"""
+    log_data = {
+        "data": {
+            "timestamp": "2024-01-15T10:30:00Z",
+            "service": "multi-field-service",
+            "level": "INFO",
+            "message": "Test message",
+            "source_type": "application",  # This should take precedence
+            "type": "system",
+            "log_type": "audit"
+        }
+    }
+    
+    response = client.post("/logs?source_type=application", json=log_data)
+    assert response.status_code == 200
+    
+    result = response.json()
+    assert result["status"] == "success"
+    
+    # Test that it doesn't match other fields when source_type is present
+    response = client.post("/logs?source_type=system", json=log_data)
+    assert response.status_code == 200
+    
+    result = response.json()
+    assert result["status"] == "filtered"
+    assert result["detected_source_type"] == "application"
+
 if __name__ == "__main__":
     pytest.main([__file__])
