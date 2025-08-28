@@ -7,9 +7,11 @@ from sqlalchemy.orm import declarative_base
 from sqlalchemy.orm import sessionmaker, Session
 from pydantic import BaseModel, Field
 from typing import Dict, Any, Optional, List
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 import json
 import logging
+import asyncio
+from contextlib import asynccontextmanager
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
@@ -82,12 +84,26 @@ class StatsResponse(BaseModel):
     stats: List[ServiceStats]
     total_services: int
 
-# FastAPI app
-app = FastAPI(
-    title="Log Ingestion Microservice",
-    description="A microservice for ingesting, normalizing, and analyzing JSON logs",
-    version="1.0.0"
-)
+class RetentionPolicy(BaseModel):
+    """Retention policy configuration"""
+    log_level: str = Field(..., description="Log level to apply policy to (ERROR, WARNING, INFO, DEBUG, TRACE, or * for all)")
+    service_name: str = Field(..., description="Service name to apply policy to (or * for all services)")
+    retention_days: int = Field(..., ge=1, le=3650, description="Number of days to retain logs (1-3650)")
+
+class RetentionStats(BaseModel):
+    """Statistics for retention cleanup"""
+    total_logs_before: int
+    total_logs_after: int
+    logs_deleted: int
+    cleanup_duration_seconds: float
+    policies_applied: List[Dict[str, Any]]
+
+class RetentionPolicyResponse(BaseModel):
+    """Response model for retention policy operations"""
+    policies: List[RetentionPolicy]
+    total_policies: int
+
+# FastAPI app (will be redefined later with lifespan)
 
 # Dependency to get database session
 def get_db():
@@ -224,6 +240,159 @@ def normalize_log_data(raw_data: Dict[str, Any]) -> NormalizedLog:
         log_level=normalize_log_level(raw_data),
         message=normalize_message(raw_data)
     )
+
+# Log Retention Management
+# Default retention policies (can be overridden via API)
+DEFAULT_RETENTION_POLICIES = [
+    RetentionPolicy(log_level="ERROR", service_name="*", retention_days=90),
+    RetentionPolicy(log_level="WARNING", service_name="*", retention_days=60),
+    RetentionPolicy(log_level="INFO", service_name="*", retention_days=30),
+    RetentionPolicy(log_level="DEBUG", service_name="*", retention_days=7),
+    RetentionPolicy(log_level="TRACE", service_name="*", retention_days=3),
+]
+
+# In-memory storage for retention policies (in production, use database)
+retention_policies: List[RetentionPolicy] = DEFAULT_RETENTION_POLICIES.copy()
+
+def get_applicable_retention_days(service_name: str, log_level: str) -> int:
+    """Get the retention days for a specific service and log level"""
+    # Find most specific policy first (exact service match)
+    for policy in retention_policies:
+        if (policy.service_name == service_name and 
+            (policy.log_level == log_level or policy.log_level == "*")):
+            return policy.retention_days
+    
+    # Find wildcard service policy
+    for policy in retention_policies:
+        if (policy.service_name == "*" and 
+            (policy.log_level == log_level or policy.log_level == "*")):
+            return policy.retention_days
+    
+    # Default fallback
+    return 30
+
+def apply_retention_policies(db: Session) -> RetentionStats:
+    """Apply retention policies and clean up old logs"""
+    import time
+    start_time = time.time()
+    
+    # Get total logs before cleanup
+    total_logs_before = db.query(LogEntry).count()
+    
+    policies_applied = []
+    total_deleted = 0
+    
+    # Group policies by retention days for efficient cleanup
+    retention_groups = {}
+    for policy in retention_policies:
+        days = policy.retention_days
+        if days not in retention_groups:
+            retention_groups[days] = []
+        retention_groups[days].append(policy)
+    
+    # Apply each retention period
+    for retention_days, policies in retention_groups.items():
+        cutoff_date = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=retention_days)
+        
+        # Build query for this retention period
+        query = db.query(LogEntry).filter(LogEntry.timestamp < cutoff_date)
+        
+        # Apply service and log level filters
+        service_conditions = []
+        level_conditions = []
+        
+        for policy in policies:
+            if policy.service_name != "*":
+                service_conditions.append(policy.service_name)
+            if policy.log_level != "*":
+                level_conditions.append(policy.log_level)
+        
+        # If we have specific services, filter by them
+        if service_conditions:
+            query = query.filter(LogEntry.service_name.in_(service_conditions))
+        
+        # If we have specific levels, filter by them
+        if level_conditions:
+            query = query.filter(LogEntry.log_level.in_(level_conditions))
+        
+        # Count and delete
+        logs_to_delete = query.count()
+        if logs_to_delete > 0:
+            deleted_count = query.delete(synchronize_session=False)
+            total_deleted += deleted_count
+            
+            policies_applied.append({
+                "retention_days": retention_days,
+                "policies": [p.model_dump() for p in policies],
+                "logs_deleted": deleted_count,
+                "cutoff_date": cutoff_date.isoformat()
+            })
+            
+            logger.info(f"Deleted {deleted_count} logs older than {retention_days} days")
+    
+    # Commit the changes
+    db.commit()
+    
+    # Get total logs after cleanup
+    total_logs_after = db.query(LogEntry).count()
+    
+    end_time = time.time()
+    duration = end_time - start_time
+    
+    logger.info(f"Retention cleanup completed: {total_deleted} logs deleted in {duration:.2f}s")
+    
+    return RetentionStats(
+        total_logs_before=total_logs_before,
+        total_logs_after=total_logs_after,
+        logs_deleted=total_deleted,
+        cleanup_duration_seconds=duration,
+        policies_applied=policies_applied
+    )
+
+# Background task for automatic cleanup
+cleanup_task = None
+
+async def periodic_cleanup():
+    """Periodic cleanup task that runs every hour"""
+    while True:
+        try:
+            await asyncio.sleep(3600)  # Wait 1 hour
+            db = SessionLocal()
+            try:
+                stats = apply_retention_policies(db)
+                if stats.logs_deleted > 0:
+                    logger.info(f"Automatic cleanup: {stats.logs_deleted} logs deleted")
+            finally:
+                db.close()
+        except Exception as e:
+            logger.error(f"Error in periodic cleanup: {str(e)}")
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Manage application lifespan events"""
+    # Startup
+    global cleanup_task
+    cleanup_task = asyncio.create_task(periodic_cleanup())
+    logger.info("Started automatic log retention cleanup task")
+    
+    yield
+    
+    # Shutdown
+    if cleanup_task:
+        cleanup_task.cancel()
+        try:
+            await cleanup_task
+        except asyncio.CancelledError:
+            pass
+    logger.info("Stopped automatic log retention cleanup task")
+
+# Create FastAPI app with lifespan
+app = FastAPI(
+    title="Log Ingestion Microservice",
+    description="A microservice for ingesting, normalizing, and analyzing JSON logs with automatic log retention",
+    version="1.1.0",
+    lifespan=lifespan
+)
 
 # API Endpoints
 @app.get("/")
@@ -364,6 +533,202 @@ async def get_logs_by_service(
     except Exception as e:
         logger.error(f"Error retrieving logs for service {service_name}: {str(e)}")
         raise HTTPException(status_code=500, detail=f"Error retrieving logs: {str(e)}")
+
+# Retention Policy Management Endpoints
+
+@app.get("/retention/policies", response_model=RetentionPolicyResponse)
+async def get_retention_policies():
+    """
+    Get all current retention policies
+    """
+    return RetentionPolicyResponse(
+        policies=retention_policies,
+        total_policies=len(retention_policies)
+    )
+
+@app.post("/retention/policies")
+async def add_retention_policy(policy: RetentionPolicy):
+    """
+    Add a new retention policy
+    """
+    try:
+        # Validate log level
+        valid_levels = ["ERROR", "WARNING", "INFO", "DEBUG", "TRACE", "*"]
+        if policy.log_level not in valid_levels:
+            raise HTTPException(
+                status_code=400, 
+                detail=f"Invalid log_level. Must be one of: {', '.join(valid_levels)}"
+            )
+        
+        # Check for duplicate policies
+        for existing_policy in retention_policies:
+            if (existing_policy.log_level == policy.log_level and 
+                existing_policy.service_name == policy.service_name):
+                raise HTTPException(
+                    status_code=409, 
+                    detail=f"Policy already exists for log_level='{policy.log_level}' and service_name='{policy.service_name}'"
+                )
+        
+        retention_policies.append(policy)
+        logger.info(f"Added retention policy: {policy.model_dump()}")
+        
+        return {
+            "status": "success",
+            "message": "Retention policy added successfully",
+            "policy": policy.model_dump()
+        }
+        
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error adding retention policy: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Error adding retention policy: {str(e)}")
+
+@app.put("/retention/policies")
+async def update_retention_policy(policy: RetentionPolicy):
+    """
+    Update an existing retention policy
+    """
+    try:
+        # Validate log level
+        valid_levels = ["ERROR", "WARNING", "INFO", "DEBUG", "TRACE", "*"]
+        if policy.log_level not in valid_levels:
+            raise HTTPException(
+                status_code=400, 
+                detail=f"Invalid log_level. Must be one of: {', '.join(valid_levels)}"
+            )
+        
+        # Find and update existing policy
+        for i, existing_policy in enumerate(retention_policies):
+            if (existing_policy.log_level == policy.log_level and 
+                existing_policy.service_name == policy.service_name):
+                retention_policies[i] = policy
+                logger.info(f"Updated retention policy: {policy.model_dump()}")
+                return {
+                    "status": "success",
+                    "message": "Retention policy updated successfully",
+                    "policy": policy.model_dump()
+                }
+        
+        raise HTTPException(
+            status_code=404, 
+            detail=f"Policy not found for log_level='{policy.log_level}' and service_name='{policy.service_name}'"
+        )
+        
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error updating retention policy: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Error updating retention policy: {str(e)}")
+
+@app.delete("/retention/policies")
+async def delete_retention_policy(
+    log_level: str = Query(..., description="Log level of the policy to delete"),
+    service_name: str = Query(..., description="Service name of the policy to delete")
+):
+    """
+    Delete a retention policy
+    """
+    try:
+        # Find and remove policy
+        for i, existing_policy in enumerate(retention_policies):
+            if (existing_policy.log_level == log_level and 
+                existing_policy.service_name == service_name):
+                deleted_policy = retention_policies.pop(i)
+                logger.info(f"Deleted retention policy: {deleted_policy.model_dump()}")
+                return {
+                    "status": "success",
+                    "message": "Retention policy deleted successfully",
+                    "deleted_policy": deleted_policy.model_dump()
+                }
+        
+        raise HTTPException(
+            status_code=404, 
+            detail=f"Policy not found for log_level='{log_level}' and service_name='{service_name}'"
+        )
+        
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error deleting retention policy: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Error deleting retention policy: {str(e)}")
+
+@app.post("/retention/cleanup", response_model=RetentionStats)
+async def manual_cleanup(db: Session = Depends(get_db)):
+    """
+    Manually trigger retention policy cleanup
+    """
+    try:
+        stats = apply_retention_policies(db)
+        return stats
+        
+    except Exception as e:
+        logger.error(f"Error during manual cleanup: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Error during cleanup: {str(e)}")
+
+@app.get("/retention/preview")
+async def preview_cleanup(db: Session = Depends(get_db)):
+    """
+    Preview what logs would be deleted by current retention policies without actually deleting them
+    """
+    try:
+        preview_results = []
+        total_to_delete = 0
+        
+        # Group policies by retention days for efficient preview
+        retention_groups = {}
+        for policy in retention_policies:
+            days = policy.retention_days
+            if days not in retention_groups:
+                retention_groups[days] = []
+            retention_groups[days].append(policy)
+        
+        # Preview each retention period
+        for retention_days, policies in retention_groups.items():
+            cutoff_date = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=retention_days)
+            
+            # Build query for this retention period
+            query = db.query(LogEntry).filter(LogEntry.timestamp < cutoff_date)
+            
+            # Apply service and log level filters
+            service_conditions = []
+            level_conditions = []
+            
+            for policy in policies:
+                if policy.service_name != "*":
+                    service_conditions.append(policy.service_name)
+                if policy.log_level != "*":
+                    level_conditions.append(policy.log_level)
+            
+            # If we have specific services, filter by them
+            if service_conditions:
+                query = query.filter(LogEntry.service_name.in_(service_conditions))
+            
+            # If we have specific levels, filter by them
+            if level_conditions:
+                query = query.filter(LogEntry.log_level.in_(level_conditions))
+            
+            # Count logs that would be deleted
+            logs_to_delete = query.count()
+            total_to_delete += logs_to_delete
+            
+            if logs_to_delete > 0:
+                preview_results.append({
+                    "retention_days": retention_days,
+                    "policies": [p.model_dump() for p in policies],
+                    "logs_to_delete": logs_to_delete,
+                    "cutoff_date": cutoff_date.isoformat()
+                })
+        
+        return {
+            "total_logs_to_delete": total_to_delete,
+            "preview_results": preview_results,
+            "current_total_logs": db.query(LogEntry).count()
+        }
+        
+    except Exception as e:
+        logger.error(f"Error during cleanup preview: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Error during preview: {str(e)}")
 
 if __name__ == "__main__":
     import uvicorn
