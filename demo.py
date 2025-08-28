@@ -101,8 +101,76 @@ def test_service():
     
     print("   ✅ Added additional logs")
     
+    # Test source_type filtering
+    print("\n4. Testing source_type filtering...")
+    
+    # Test logs with different source types
+    source_type_logs = [
+        {
+            "name": "Application Log",
+            "data": {
+                "timestamp": "2024-01-15T10:35:00Z",
+                "service": "web-app",
+                "level": "INFO",
+                "message": "User logged in successfully",
+                "source_type": "application"
+            }
+        },
+        {
+            "name": "System Log",
+            "data": {
+                "timestamp": "2024-01-15T10:36:00Z",
+                "service": "system-monitor",
+                "level": "WARNING",
+                "message": "High CPU usage detected",
+                "type": "system"
+            }
+        },
+        {
+            "name": "Audit Log",
+            "data": {
+                "timestamp": "2024-01-15T10:37:00Z",
+                "service": "audit-service",
+                "level": "INFO",
+                "message": "Permission granted for user action",
+                "log_type": "audit"
+            }
+        }
+    ]
+    
+    # Test filtering by application logs only
+    print("   📋 Testing application log filtering...")
+    for log_entry in source_type_logs:
+        response = requests.post(
+            f"{BASE_URL}/logs?source_type=application",
+            json={"data": log_entry["data"]}
+        )
+        
+        if response.status_code == 200:
+            result = response.json()
+            if result["status"] == "success":
+                print(f"      ✅ {log_entry['name']} - Accepted")
+            else:
+                print(f"      🚫 {log_entry['name']} - Filtered (detected: {result.get('detected_source_type', 'None')})")
+        else:
+            print(f"      ❌ {log_entry['name']} - Error: {response.status_code}")
+    
+    # Test without filtering (should accept all)
+    print("   📋 Testing without filtering...")
+    for log_entry in source_type_logs:
+        response = requests.post(
+            f"{BASE_URL}/logs",
+            json={"data": log_entry["data"]}
+        )
+        
+        if response.status_code == 200:
+            result = response.json()
+            print(f"      ✅ {log_entry['name']} - Accepted")
+        else:
+            print(f"      ❌ {log_entry['name']} - Error: {response.status_code}")
+    
     # Test statistics endpoint
-    print("\n4. Testing statistics endpoint...")
+    print("\n5. Testing statistics endpoint...")
     response = requests.get(f"{BASE_URL}/stats")
     if response.status_code == 200:
         stats = response.json()
@@ -117,7 +185,7 @@ def test_service():
         print(f"   ❌ Failed to get stats - {response.status_code}: {response.text}")
     
     # Test service-specific logs
-    print("\n5. Testing service-specific log retrieval...")
+    print("\n6. Testing service-specific log retrieval...")
     response = requests.get(f"{BASE_URL}/logs/user-service?limit=5")
     if response.status_code == 200:
         logs = response.json()
